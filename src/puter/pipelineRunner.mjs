@@ -107,8 +107,11 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
       puterMirrored = true;
     }
 
-    // WordPress media uploads (image + video)
+    // WordPress media uploads (image + video), guarded against 1x1 fallback PNGs
     const wpUploads = { image: null, video: null };
+    const allowFallbackWpUpload =
+      String(process.env.WP_ALLOW_FALLBACK_UPLOAD || "false").toLowerCase() === "true";
+
     if (job.uploadWordPress) {
       const wpOpts = {
         wpBaseUrl: process.env.WP_BASE_URL,
@@ -116,14 +119,23 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
         wpAppPassword: process.env.WP_APP_PASSWORD,
         wpBearerToken: process.env.WP_BEARER_TOKEN,
       };
-      wpUploads.image = await uploadMediaToWordPress(editFile, {
-        ...wpOpts,
-        mimeType: "image/png",
-        title: `UESP PRCE ${runId} Diagnostic Frame`,
-        altText: job.prompt.slice(0, 120),
-        caption: `run=${runId}`,
-        sha256: hashes.editedPngSha256,
-      });
+
+      if (editResult.source !== "fallback" || allowFallbackWpUpload) {
+        wpUploads.image = await uploadMediaToWordPress(editFile, {
+          ...wpOpts,
+          mimeType: "image/png",
+          title: `UESP PRCE ${runId} Diagnostic Frame`,
+          altText: job.prompt.slice(0, 120),
+          caption: `run=${runId} | source=${editResult.source}`,
+          sha256: hashes.editedPngSha256,
+        });
+      } else {
+        wpUploads.image = {
+          skipped: true,
+          reason: `Skipped fallback image upload (editSource=${editResult.source})`,
+        };
+      }
+
       if (videoUploaded) {
         wpUploads.video = await uploadMediaToWordPress(videoFile, {
           ...wpOpts,
@@ -136,9 +148,11 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
     }
 
     const diagnostics = {
-      baseSource: baseResult.source, // "genai" | "infer" | "fallback"
+      baseSource: baseResult.source, // "openrouter" | "infer" | "genai" | "fallback"
+      baseModelUsed: baseResult.modelUsed || job.genModel,
       baseError: baseResult.error || null,
-      editSource: editResult.source, // "genai" | "infer" | "fallback"
+      editSource: editResult.source, // "openrouter" | "infer" | "genai" | "fallback"
+      editModelUsed: editResult.modelUsed || job.editModel,
       editError: editResult.error || null,
       videoSource: clip?.meta?.source || (clip?.bytes ? "remote" : "skipped"),
     };
