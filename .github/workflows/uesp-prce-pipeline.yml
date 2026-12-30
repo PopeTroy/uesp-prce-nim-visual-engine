@@ -88,6 +88,7 @@ jobs:
       - name: Run UESP PRCE pipeline, SHA-256 manifest, and WordPress upload
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_STRICT_REMOTE: "false"
           NIM_IMAGE_GEN_URL: ${{ vars.NIM_IMAGE_GEN_URL }}
           NIM_IMAGE_EDIT_URL: ${{ vars.NIM_IMAGE_EDIT_URL }}
           NIM_VIDEO_URL: ${{ vars.NIM_VIDEO_URL }}
