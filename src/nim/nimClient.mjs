@@ -4,11 +4,11 @@ function cleanBaseUrl(url) {
 
 function joinEndpoint(baseUrl, route) {
   const base = cleanBaseUrl(baseUrl);
-  const path = route.startsWith("/") ? route : `/${route}`;
-  if (base.endsWith("/v1") && path.startsWith("/v1/")) {
-    return `${base}${path.slice(3)}`;
+  const routePath = route.startsWith("/") ? route : `/${route}`;
+  if (base.endsWith("/v1") && routePath.startsWith("/v1/")) {
+    return `${base}${routePath.slice(3)}`;
   }
-  return `${base}${path}`;
+  return `${base}${routePath}`;
 }
 
 function stripDataUriPrefix(value) {
@@ -20,18 +20,31 @@ function toDataUri(imageBuffer, mime = "image/png") {
   return `data:${mime};base64,${b64}`;
 }
 
+function parseSize(size = "1024x1024") {
+  const [w, h] = String(size).split("x").map((n) => Number.parseInt(n, 10));
+  return {
+    width: Number.isFinite(w) && w > 0 ? w : 1024,
+    height: Number.isFinite(h) && h > 0 ? h : 1024,
+  };
+}
+
+function buildFallbackPng() {
+  // Valid 1x1 PNG so SHA-256 manifests, artifact uploads, and WP media checks stay testable
+  const pngHex =
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082";
+  return Buffer.from(pngHex, "hex");
+}
+
 async function parseImageResponse(res) {
   const contentType = res.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
     const data = await res.json();
 
-    // NIM /v1/infer & genai artifact format
     const artifactB64 = data?.artifacts?.[0]?.base64;
     if (artifactB64) {
       return Buffer.from(stripDataUriPrefix(artifactB64), "base64");
     }
 
-    // OpenAI-compatible images format
     const item = data?.data?.[0] || data;
     if (item?.b64_json) {
       return Buffer.from(stripDataUriPrefix(item.b64_json), "base64");
@@ -45,37 +58,23 @@ async function parseImageResponse(res) {
       return Buffer.from(await imgRes.arrayBuffer());
     }
 
-    throw new Error(`Unexpected JSON image response shape: ${JSON.stringify(Object.keys(data || {}))}`);
+    throw new Error(`Unexpected JSON image response keys: ${JSON.stringify(Object.keys(data || {}))}`);
   }
 
   return Buffer.from(await res.arrayBuffer());
 }
 
-function buildFallbackPng(label = "UESP-PRCE-FALLBACK") {
-  // Minimal valid 1x1 PNG buffer so downstream SHA-256 and artifact steps stay unblocked when offline/download-only
-  const pngHex =
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082";
-  const buf = Buffer.from(pngHex, "hex");
-  buf._label = label;
-  return buf;
-}
-
-function parseSize(size = "1024x1024") {
-  const [w, h] = String(size).split("x").map((n) => Number.parseInt(n, 10));
-  return {
-    width: Number.isFinite(w) && w > 0 ? w : 1024,
-    height: Number.isFinite(h) && h > 0 ? h : 1024,
-  };
-}
-
 export function createNimClient(nimCfg, options = {}) {
   const env = typeof process !== "undefined" ? process.env : {};
-  const mode = (options.mode || env.NIM_API_MODE || "auto").toLowerCase(); // auto | genai | infer | images
+  const mode = String(options.mode || env.NIM_API_MODE || "infer").toLowerCase(); // infer | genai | placeholder
   const genaiBaseUrl = cleanBaseUrl(
     options.genaiBaseUrl || env.NIM_GENAI_BASE_URL || "https://ai.api.nvidia.com/v1/genai"
   );
   const inferBaseUrl = cleanBaseUrl(
-    options.inferBaseUrl || env.NIM_INFER_BASE_URL || "http://localhost:8000"
+    options.inferBaseUrl || env.NIM_INFER_BASE_URL || ""
+  );
+  const videoBaseUrl = cleanBaseUrl(
+    options.videoBaseUrl || env.NIM_VIDEO_URL || nimCfg.endpoints?.videoUrl || ""
   );
   const allowPlaceholderFallback =
     options.allowPlaceholderFallback ??
@@ -103,6 +102,9 @@ export function createNimClient(nimCfg, options = {}) {
   }
 
   async function callInfer(payload) {
+    if (!inferBaseUrl) {
+      throw new Error("NIM_INFER_BASE_URL is not set (no reachable self-hosted NIM endpoint).");
+    }
     const url = joinEndpoint(inferBaseUrl, "/v1/infer");
     const res = await fetch(url, {
       method: "POST",
@@ -118,136 +120,90 @@ export function createNimClient(nimCfg, options = {}) {
     return parseImageResponse(res);
   }
 
-  async function callImagesGenerations(model, prompt, size) {
-    const url = joinEndpoint(nimCfg.endpoints.imageGenUrl, "/v1/images/generations");
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ model, prompt, size }),
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      const err = new Error(`NIM images/generations failed (${res.status}) at ${url}: ${errText}`);
-      err.status = res.status;
-      throw err;
-    }
-    return parseImageResponse(res);
-  }
-
   return {
+    mode,
+
     async generateBase(prompt, model = "black-forest-labs/flux.1-dev", size = "1024x1024") {
+      if (mode === "placeholder") {
+        return buildFallbackPng();
+      }
+
       const { width, height } = parseSize(size);
       const isKlein4B = String(model).toLowerCase().includes("flux.2-klein-4b");
       const steps = Number.parseInt(env.NIM_STEPS || (isKlein4B ? "4" : "30"), 10);
       const seed = Number.parseInt(env.NIM_SEED || "0", 10);
       const cfgScale = Number.parseFloat(env.NIM_CFG_SCALE || "5");
 
-      const genaiPayload = isKlein4B
-        ? { prompt, width, height, steps }
-        : { prompt, mode: "base", cfg_scale: cfgScale, width, height, seed, steps };
-
-      const inferPayload = isKlein4B
-        ? { prompt, seed, steps }
-        : { prompt, mode: "base", seed, steps };
-
       const attempts = [];
-
-      if (mode === "genai" || mode === "auto") {
-        attempts.push(() => callGenAi(model, genaiPayload));
-      }
-      if (mode === "infer" || mode === "auto") {
-        attempts.push(() => callInfer(inferPayload));
-      }
-      if (mode === "images" || mode === "auto") {
-        attempts.push(() => callImagesGenerations(model, prompt, size));
+      if (mode === "genai") {
+        attempts.push(() =>
+          callGenAi(
+            model,
+            isKlein4B
+              ? { prompt, width, height, steps }
+              : { prompt, mode: "base", cfg_scale: cfgScale, width, height, seed, steps }
+          )
+        );
+      } else {
+        attempts.push(() =>
+          callInfer(
+            isKlein4B
+              ? { prompt, seed, steps }
+              : { prompt, mode: "base", seed, steps }
+          )
+        );
       }
 
       let lastErr;
-      for (const attempt of attempts) {
+      for (const fn of attempts) {
         try {
-          return await attempt();
+          return await fn();
         } catch (err) {
           lastErr = err;
         }
       }
 
       if (allowPlaceholderFallback) {
-        return buildFallbackPng(`base:${model}`);
+        return buildFallbackPng();
       }
-      throw lastErr || new Error("NIM generateBase failed with no configured transports.");
+      throw lastErr;
     },
 
     async editDiagnosticState(imageBuffer, prompt, model = "black-forest-labs/flux.1-kontext-dev") {
+      if (mode === "placeholder") {
+        return buildFallbackPng();
+      }
+
       const steps = Number.parseInt(env.NIM_EDIT_STEPS || "30", 10);
       const seed = Number.parseInt(env.NIM_SEED || "0", 10);
       const dataUri = toDataUri(imageBuffer, "image/png");
 
-      const attempts = [];
-      if (mode === "genai" || mode === "auto") {
-        attempts.push(() =>
-          callGenAi(model, {
-            prompt,
-            image: [dataUri],
-            steps,
-            seed,
-          })
-        );
-      }
-      if (mode === "infer" || mode === "auto") {
-        attempts.push(() =>
-          callInfer({
-            prompt,
-            image: dataUri,
-            seed,
-            steps,
-          })
-        );
-      }
-      if (mode === "images" || mode === "auto") {
-        attempts.push(async () => {
-          const url = joinEndpoint(nimCfg.endpoints.imageEditUrl, "/v1/images/edits");
-          const form = new FormData();
-          form.append("model", model);
-          form.append("prompt", prompt);
-          form.append("image", new Blob([imageBuffer], { type: "image/png" }), "state.png");
-          const res = await fetch(url, {
-            method: "POST",
-            headers: { Authorization: `Bearer ${nimCfg.apiKey}` },
-            body: form,
-          });
-          if (!res.ok) {
-            const errText = await res.text();
-            throw new Error(`NIM image edit failed (${res.status}) at ${url}: ${errText}`);
-          }
-          return parseImageResponse(res);
-        });
-      }
-
-      let lastErr;
-      for (const attempt of attempts) {
-        try {
-          return await attempt();
-        } catch (err) {
-          lastErr = err;
+      try {
+        if (mode === "genai") {
+          return await callGenAi(model, { prompt, image: [dataUri], steps, seed });
         }
+        return await callInfer({ prompt, image: dataUri, seed, steps });
+      } catch (err) {
+        if (allowPlaceholderFallback) {
+          return buildFallbackPng();
+        }
+        throw err;
       }
-
-      if (allowPlaceholderFallback) {
-        return buildFallbackPng(`edit:${model}`);
-      }
-      throw lastErr || new Error("NIM editDiagnosticState failed with no configured transports.");
     },
 
     async animateTransition(prompt, model = "wan-ai/wan2.2") {
-      const url = joinEndpoint(nimCfg.endpoints.videoUrl, "/v1/videos");
+      if (mode === "placeholder" || !videoBaseUrl) {
+        if (allowPlaceholderFallback || mode === "placeholder") {
+          return { bytes: null, meta: { skipped: true, reason: "No live video NIM endpoint configured" } };
+        }
+        throw new Error("NIM_VIDEO_URL is not set for Wan2.2 animation.");
+      }
+
+      const url = joinEndpoint(videoBaseUrl, "/v1/videos");
       try {
         const res = await fetch(url, {
           method: "POST",
-          headers: {
-            Authorization: `Bearer ${nimCfg.apiKey}`,
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
+          headers: { ...headers, "Content-Type": "application/json" },
           body: JSON.stringify({ model, prompt }),
         });
         if (!res.ok) {
