@@ -7,6 +7,8 @@ const KEY_ENV_NAMES = [
   "NIM_API_KEY",
 ];
 
+const DEFAULT_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1";
+
 async function readSecretFile(filePath) {
   if (!filePath) return undefined;
   try {
@@ -78,17 +80,17 @@ export async function resolveNimConfig(options = {}) {
       imageGenUrl: (
         settings.imageGenUrl ||
         env.NIM_IMAGE_GEN_URL ||
-        "https://ai.api.nvidia.com/v1"
+        DEFAULT_NIM_BASE_URL
       ).replace(/\/+$/, ""),
       imageEditUrl: (
         settings.imageEditUrl ||
         env.NIM_IMAGE_EDIT_URL ||
-        "https://ai.api.nvidia.com/v1"
+        DEFAULT_NIM_BASE_URL
       ).replace(/\/+$/, ""),
       videoUrl: (
         settings.videoUrl ||
         env.NIM_VIDEO_URL ||
-        "https://ai.api.nvidia.com/v1"
+        DEFAULT_NIM_BASE_URL
       ).replace(/\/+$/, ""),
     },
   };
