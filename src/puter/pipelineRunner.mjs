@@ -1,60 +1,131 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { resolveNimConfig, redactKey } from "../config/nimSecrets.mjs";
 import { createNimClient } from "../nim/nimClient.mjs";
 import { PuterFsStore } from "./fsStore.mjs";
+import { sha256Buffer, writeSha256Manifest } from "../artifacts/sha256Manifest.mjs";
+import { uploadMediaToWordPress } from "../wp/mediaUploader.mjs";
+
+export function parseReferenceLinks(raw = "") {
+  return String(raw)
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^https?:\/\//i.test(s));
+}
 
 export async function runDiagnosticFrame(store, job, authSources = {}) {
   const nimCfg = await resolveNimConfig(authSources);
   const nim = createNimClient(nimCfg);
-  await store.initWorkspace();
 
-  const runId = job.runId;
-  const baseRel = `frames/base/${runId}.png`;
-  const editRel = `frames/edited/${runId}.png`;
-  const videoRel = `videos/${runId}.mp4`;
-  const reportRel = `reports/${runId}.json`;
+  const runId = job.runId || `run-${Date.now()}`;
+  const outDir = path.resolve(job.artifactsRoot || "artifacts", runId);
+  await fs.mkdir(outDir, { recursive: true });
 
-  const baseBytes = await nim.generateBase(job.prompt, job.genModel, job.size);
-  await store.writeFile(baseRel, new Blob([baseBytes], { type: "image/png" }));
+  const links = parseReferenceLinks(job.referenceLinks);
+  const linkContext = links.length ? `\nReference URLs: ${links.join(", ")}` : "";
+  const effectivePrompt = `${job.prompt}${linkContext}`;
+
+  const baseFile = path.join(outDir, `${runId}_base.png`);
+  const editFile = path.join(outDir, `${runId}_edited.png`);
+  const videoFile = path.join(outDir, `${runId}_motion.mp4`);
+
+  const baseBytes = await nim.generateBase(effectivePrompt, job.genModel, job.size || "1024x1024");
+  await fs.writeFile(baseFile, baseBytes);
 
   const editedBytes = await nim.editDiagnosticState(
     baseBytes,
-    job.editInstruction,
+    `${job.editInstruction}${linkContext}`,
     job.editModel
   );
-  await store.writeFile(editRel, new Blob([editedBytes], { type: "image/png" }));
+  await fs.writeFile(editFile, editedBytes);
 
-  const [baseStat, editStat] = await Promise.all([
-    store.stat(baseRel),
-    store.stat(editRel),
-  ]);
+  const hashes = {
+    basePngSha256: sha256Buffer(baseBytes),
+    editedPngSha256: sha256Buffer(editedBytes),
+    videoMp4Sha256: null,
+  };
 
-  let videoMeta = null;
-  if (job.report?.passed) {
+  let videoUploaded = false;
+  let videoBytes = null;
+  if (job.report?.passed !== false) {
     const clip = await nim.animateTransition(job.motionPrompt, job.videoModel);
-    if (clip.bytes) {
-      await store.writeFile(videoRel, new Blob([clip.bytes], { type: "video/mp4" }));
-      videoMeta = await store.stat(videoRel);
-    } else {
-      videoMeta = clip.meta;
+    if (clip?.bytes) {
+      videoBytes = Buffer.from(clip.bytes);
+      await fs.writeFile(videoFile, videoBytes);
+      hashes.videoMp4Sha256 = sha256Buffer(videoBytes);
+      videoUploaded = true;
     }
-  } else {
-    await store.copy(editRel, `archive/${runId}_rejected.png`);
+  }
+
+  // Optional mirror to puter.fs when available
+  let puterMirrored = false;
+  if (store) {
+    await store.initWorkspace();
+    await store.writeFile(`frames/base/${runId}.png`, new Blob([baseBytes], { type: "image/png" }));
+    await store.writeFile(`frames/edited/${runId}.png`, new Blob([editedBytes], { type: "image/png" }));
+    if (videoBytes) {
+      await store.writeFile(`videos/${runId}.mp4`, new Blob([videoBytes], { type: "video/mp4" }));
+    }
+    puterMirrored = true;
+  }
+
+  // WordPress media uploads (image + video)
+  const wpUploads = { image: null, video: null };
+  if (job.uploadWordPress) {
+    const wpOpts = {
+      wpBaseUrl: process.env.WP_BASE_URL,
+      wpUsername: process.env.WP_USERNAME,
+      wpAppPassword: process.env.WP_APP_PASSWORD,
+      wpBearerToken: process.env.WP_BEARER_TOKEN,
+    };
+    wpUploads.image = await uploadMediaToWordPress(editFile, {
+      ...wpOpts,
+      mimeType: "image/png",
+      title: `UESP PRCE ${runId} Diagnostic Frame`,
+      altText: job.prompt.slice(0, 120),
+      caption: `run=${runId}`,
+      sha256: hashes.editedPngSha256,
+    });
+    if (videoUploaded) {
+      wpUploads.video = await uploadMediaToWordPress(videoFile, {
+        ...wpOpts,
+        mimeType: "video/mp4",
+        title: `UESP PRCE ${runId} Motion`,
+        caption: `run=${runId}`,
+        sha256: hashes.videoMp4Sha256,
+      });
+    }
   }
 
   const report = {
     runId,
     authSource: nimCfg.source,
     keyFingerprint: redactKey(nimCfg.apiKey),
-    metrics: job.report,
-    artifacts: { baseStat, editStat, videoMeta },
+    prompt: job.prompt,
+    referenceLinks: links,
+    hashes,
+    puterMirrored,
+    wpUploads,
     updatedAt: new Date().toISOString(),
   };
 
-  await store.writeJson(reportRel, report);
-  return report;
+  await fs.writeFile(path.join(outDir, `${runId}_report.json`), JSON.stringify(report, null, 2), "utf8");
+
+  const manifest = await writeSha256Manifest(path.resolve(job.artifactsRoot || "artifacts"), {
+    runId,
+    githubRunId: process.env.GITHUB_RUN_ID || null,
+    githubSha: process.env.GITHUB_SHA || null,
+    referenceLinks: links,
+    wpUploads,
+  });
+
+  if (store) {
+    await store.writeJson(`reports/${runId}.json`, { ...report, manifest });
+  }
+
+  return { report, manifest };
 }
 
-// CLI entry point for local / CI dry-run verification
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = new Set(process.argv.slice(2));
   if (args.has("--verify-auth")) {
@@ -67,21 +138,40 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         endpoints: cfg.endpoints,
       })
     );
-  } else if (globalThis.puter?.fs) {
-    const store = new PuterFsStore(globalThis.puter, process.env.PUTER_ROOT_DIR || "uesp-prce");
-    const out = await runDiagnosticFrame(store, {
-      runId: "diag-001",
-      prompt: "UESP PRCE diagnostic topology diagram, clean vector grid, high contrast",
-      editInstruction: "Highlight node PRCE-02 resonance fault in amber with crisp callout",
-      motionPrompt: "Smooth telemetry pulse along UESP PRCE diagnostic bus",
-      genModel: "black-forest-labs/flux.1-dev",
-      editModel: "black-forest-labs/flux.1-kontext-dev",
-      videoModel: "wan-ai/wan2.2",
-      size: "1024x1024",
-      report: { passed: true, td: 0.14, shi: 0.91, apexStrength: 0.0 },
+  } else if (args.has("--execute")) {
+    const store = globalThis.puter?.fs
+      ? new PuterFsStore(globalThis.puter, process.env.PUTER_ROOT_DIR || "uesp-prce")
+      : null;
+
+    const runId =
+      (process.env.PIPELINE_RUN_ID || "").trim() ||
+      `run-${process.env.GITHUB_RUN_ID || Date.now()}`;
+
+    const uploadWp =
+      String(process.env.PIPELINE_UPLOAD_WP || "true").toLowerCase() === "true";
+
+    const result = await runDiagnosticFrame(store, {
+      runId,
+      artifactsRoot: "artifacts",
+      prompt:
+        process.env.PIPELINE_PROMPT ||
+        "UESP PRCE diagnostic topology diagram, clean vector grid, high contrast",
+      editInstruction:
+        process.env.PIPELINE_EDIT_INSTRUCTION ||
+        "Highlight node PRCE-02 resonance fault in amber with crisp callout",
+      motionPrompt:
+        process.env.PIPELINE_MOTION_PROMPT ||
+        "Smooth telemetry pulse along UESP PRCE diagnostic bus",
+      referenceLinks: process.env.PIPELINE_REFERENCE_LINKS || "",
+      genModel: process.env.PIPELINE_GEN_MODEL || "black-forest-labs/flux.1-dev",
+      editModel: process.env.PIPELINE_EDIT_MODEL || "black-forest-labs/flux.1-kontext-dev",
+      videoModel: process.env.PIPELINE_VIDEO_MODEL || "wan-ai/wan2.2",
+      uploadWordPress: uploadWp,
+      report: { passed: true },
     });
-    console.log(JSON.stringify(out, null, 2));
+
+    console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log("Set globalThis.puter.fs for full run, or pass --verify-auth to validate NVIDIA_API_KEY.");
+    console.log("Usage: --verify-auth | --execute");
   }
 }
