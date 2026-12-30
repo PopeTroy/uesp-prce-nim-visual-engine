@@ -1,0 +1,16 @@
+image_generation:
+  base_url: "https://ai.api.nvidia.com/v1"
+  endpoint: "/v1/images/generations"
+  model: "black-forest-labs/flux.1-dev"
+  size: "1024x1024"
+
+image_editing:
+  base_url: "https://ai.api.nvidia.com/v1"
+  endpoint: "/v1/images/edits"
+  model: "black-forest-labs/flux.1-kontext-dev"
+
+video_generation:
+  base_url: "https://ai.api.nvidia.com/v1"
+  endpoint: "/v1/videos"
+  model: "wan-ai/wan2.2"
+  variant: "i2v"
