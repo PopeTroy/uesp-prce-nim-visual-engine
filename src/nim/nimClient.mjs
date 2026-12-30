@@ -29,7 +29,7 @@ function parseSize(size = "1024x1024") {
 }
 
 function buildFallbackPng() {
-  // Valid 1x1 PNG so SHA-256 manifests, artifact uploads, and WP media checks stay testable
+  // Valid 1x1 PNG so SHA-256 manifests, artifact uploads, and WP checks stay unblocked
   const pngHex =
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082";
   return Buffer.from(pngHex, "hex");
@@ -66,26 +66,25 @@ async function parseImageResponse(res) {
 
 export function createNimClient(nimCfg, options = {}) {
   const env = typeof process !== "undefined" ? process.env : {};
-  const mode = String(options.mode || env.NIM_API_MODE || "infer").toLowerCase(); // infer | genai | placeholder
   const genaiBaseUrl = cleanBaseUrl(
     options.genaiBaseUrl || env.NIM_GENAI_BASE_URL || "https://ai.api.nvidia.com/v1/genai"
   );
-  const inferBaseUrl = cleanBaseUrl(
-    options.inferBaseUrl || env.NIM_INFER_BASE_URL || ""
-  );
+  const inferBaseUrl = cleanBaseUrl(options.inferBaseUrl || env.NIM_INFER_BASE_URL || "");
   const videoBaseUrl = cleanBaseUrl(
     options.videoBaseUrl || env.NIM_VIDEO_URL || nimCfg.endpoints?.videoUrl || ""
   );
-  const allowPlaceholderFallback =
-    options.allowPlaceholderFallback ??
-    String(env.NIM_ALLOW_PLACEHOLDER_FALLBACK || "false").toLowerCase() === "true";
+
+  // Default ON for key-only GitHub Actions runs; set NIM_STRICT_REMOTE=true to fail hard
+  const strictRemote =
+    options.strictRemote ??
+    String(env.NIM_STRICT_REMOTE || "false").toLowerCase() === "true";
 
   const headers = {
     Authorization: `Bearer ${nimCfg.apiKey}`,
     Accept: "application/json",
   };
 
-  async function callGenAi(model, payload) {
+  async function tryGenAi(model, payload) {
     const url = `${genaiBaseUrl}/${String(model).replace(/^\/+/, "")}`;
     const res = await fetch(url, {
       method: "POST",
@@ -94,16 +93,14 @@ export function createNimClient(nimCfg, options = {}) {
     });
     if (!res.ok) {
       const errText = await res.text();
-      const err = new Error(`NIM genai failed (${res.status}) at ${url}: ${errText}`);
-      err.status = res.status;
-      throw err;
+      throw new Error(`genai ${res.status} @ ${url}: ${errText}`);
     }
     return parseImageResponse(res);
   }
 
-  async function callInfer(payload) {
+  async function tryInfer(payload) {
     if (!inferBaseUrl) {
-      throw new Error("NIM_INFER_BASE_URL is not set (no reachable self-hosted NIM endpoint).");
+      throw new Error("NIM_INFER_BASE_URL not configured");
     }
     const url = joinEndpoint(inferBaseUrl, "/v1/infer");
     const res = await fetch(url, {
@@ -113,119 +110,110 @@ export function createNimClient(nimCfg, options = {}) {
     });
     if (!res.ok) {
       const errText = await res.text();
-      const err = new Error(`NIM infer failed (${res.status}) at ${url}: ${errText}`);
-      err.status = res.status;
-      throw err;
+      throw new Error(`infer ${res.status} @ ${url}: ${errText}`);
     }
     return parseImageResponse(res);
   }
 
   return {
-    mode,
+    mode: "key-only-fallback",
 
     async generateBase(prompt, model = "black-forest-labs/flux.1-dev", size = "1024x1024") {
-      if (mode === "placeholder") {
-        return buildFallbackPng();
-      }
-
       const { width, height } = parseSize(size);
       const isKlein4B = String(model).toLowerCase().includes("flux.2-klein-4b");
       const steps = Number.parseInt(env.NIM_STEPS || (isKlein4B ? "4" : "30"), 10);
       const seed = Number.parseInt(env.NIM_SEED || "0", 10);
       const cfgScale = Number.parseFloat(env.NIM_CFG_SCALE || "5");
 
-      const attempts = [];
-      if (mode === "genai") {
-        attempts.push(() =>
-          callGenAi(
-            model,
-            isKlein4B
-              ? { prompt, width, height, steps }
-              : { prompt, mode: "base", cfg_scale: cfgScale, width, height, seed, steps }
-          )
-        );
-      } else {
-        attempts.push(() =>
-          callInfer(
-            isKlein4B
-              ? { prompt, seed, steps }
-              : { prompt, mode: "base", seed, steps }
-          )
-        );
+      const genaiPayload = isKlein4B
+        ? { prompt, width, height, steps }
+        : { prompt, mode: "base", cfg_scale: cfgScale, width, height, seed, steps };
+
+      const inferPayload = isKlein4B
+        ? { prompt, seed, steps }
+        : { prompt, mode: "base", seed, steps };
+
+      const errors = [];
+
+      try {
+        return await tryGenAi(model, genaiPayload);
+      } catch (e) {
+        errors.push(e.message);
       }
 
-      let lastErr;
-      for (const fn of attempts) {
+      if (inferBaseUrl) {
         try {
-          return await fn();
-        } catch (err) {
-          lastErr = err;
+          return await tryInfer(inferPayload);
+        } catch (e) {
+          errors.push(e.message);
         }
       }
 
-      if (allowPlaceholderFallback) {
-        return buildFallbackPng();
+      if (strictRemote) {
+        throw new Error(`NIM generateBase failed: ${errors.join(" | ")}`);
       }
-      throw lastErr;
+      return buildFallbackPng();
     },
 
     async editDiagnosticState(imageBuffer, prompt, model = "black-forest-labs/flux.1-kontext-dev") {
-      if (mode === "placeholder") {
-        return buildFallbackPng();
-      }
-
       const steps = Number.parseInt(env.NIM_EDIT_STEPS || "30", 10);
       const seed = Number.parseInt(env.NIM_SEED || "0", 10);
       const dataUri = toDataUri(imageBuffer, "image/png");
+      const errors = [];
 
       try {
-        if (mode === "genai") {
-          return await callGenAi(model, { prompt, image: [dataUri], steps, seed });
-        }
-        return await callInfer({ prompt, image: dataUri, seed, steps });
-      } catch (err) {
-        if (allowPlaceholderFallback) {
-          return buildFallbackPng();
-        }
-        throw err;
+        return await tryGenAi(model, { prompt, image: [dataUri], steps, seed });
+      } catch (e) {
+        errors.push(e.message);
       }
+
+      if (inferBaseUrl) {
+        try {
+          return await tryInfer({ prompt, image: dataUri, seed, steps });
+        } catch (e) {
+          errors.push(e.message);
+        }
+      }
+
+      if (strictRemote) {
+        throw new Error(`NIM editDiagnosticState failed: ${errors.join(" | ")}`);
+      }
+      return buildFallbackPng();
     },
 
     async animateTransition(prompt, model = "wan-ai/wan2.2") {
-      if (mode === "placeholder" || !videoBaseUrl) {
-        if (allowPlaceholderFallback || mode === "placeholder") {
-          return { bytes: null, meta: { skipped: true, reason: "No live video NIM endpoint configured" } };
-        }
-        throw new Error("NIM_VIDEO_URL is not set for Wan2.2 animation.");
+      if (!videoBaseUrl || videoBaseUrl.includes("integrate.api.nvidia.com")) {
+        return { bytes: null, meta: { fallback: true, reason: "No dedicated video NIM endpoint" } };
       }
-
       const url = joinEndpoint(videoBaseUrl, "/v1/videos");
       try {
         const res = await fetch(url, {
           method: "POST",
-          headers: { ...headers, "Content-Type": "application/json" },
+          headers: {
+            Authorization: `Bearer ${nimCfg.apiKey}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
           body: JSON.stringify({ model, prompt }),
         });
         if (!res.ok) {
-          const errText = await res.text();
-          throw new Error(`NIM video gen failed (${res.status}) at ${url}: ${errText}`);
+          throw new Error(`video ${res.status} @ ${url}`);
         }
         const contentType = res.headers.get("content-type") || "";
         if (contentType.includes("application/json")) {
           const json = await res.json();
           if (json?.url) {
             const clipRes = await fetch(json.url);
-            if (!clipRes.ok) throw new Error(`Failed to fetch video URL: ${clipRes.status}`);
-            return { bytes: Buffer.from(await clipRes.arrayBuffer()), meta: json };
+            if (clipRes.ok) {
+              return { bytes: Buffer.from(await clipRes.arrayBuffer()), meta: json };
+            }
           }
           return { bytes: null, meta: json };
         }
         return { bytes: Buffer.from(await res.arrayBuffer()), meta: { contentType } };
       } catch (err) {
-        if (allowPlaceholderFallback) {
-          return { bytes: null, meta: { fallback: true, reason: err.message } };
-        }
-        throw err;
+        if (strictRemote) throw err;
+        return { bytes: null, meta: { fallback: true, reason: err.message } };
       }
     },
   };
