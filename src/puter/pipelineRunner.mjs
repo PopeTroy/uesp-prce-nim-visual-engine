@@ -27,35 +27,54 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
   const effectivePrompt = `${job.prompt}${linkContext}`;
 
   const baseFile = path.join(outDir, `${runId}_base.png`);
+  const baseFallbackSvgFile = path.join(outDir, `${runId}_base_fallback.svg`);
   const editFile = path.join(outDir, `${runId}_edited.png`);
+  const editFallbackSvgFile = path.join(outDir, `${runId}_edited_fallback.svg`);
   const videoFile = path.join(outDir, `${runId}_motion.mp4`);
 
-  let baseBytes;
-  let editedBytes;
+  let baseResult;
+  let editResult;
+  let clip = null;
   let videoBytes = null;
   let videoUploaded = false;
 
   const hashes = {
     basePngSha256: null,
+    baseFallbackSvgSha256: null,
     editedPngSha256: null,
+    editedFallbackSvgSha256: null,
     videoMp4Sha256: null,
   };
 
   try {
-    baseBytes = await nim.generateBase(effectivePrompt, job.genModel, job.size || "1024x1024");
+    baseResult = await nim.generateBase(effectivePrompt, job.genModel, job.size || "1024x1024");
+    const baseBytes = Buffer.from(baseResult.bytes);
     await fs.writeFile(baseFile, baseBytes);
     hashes.basePngSha256 = sha256Buffer(baseBytes);
 
-    editedBytes = await nim.editDiagnosticState(
+    if (baseResult.svg) {
+      const baseSvgBytes = Buffer.from(baseResult.svg);
+      await fs.writeFile(baseFallbackSvgFile, baseSvgBytes);
+      hashes.baseFallbackSvgSha256 = sha256Buffer(baseSvgBytes);
+    }
+
+    editResult = await nim.editDiagnosticState(
       baseBytes,
       `${job.editInstruction}${linkContext}`,
       job.editModel
     );
+    const editedBytes = Buffer.from(editResult.bytes);
     await fs.writeFile(editFile, editedBytes);
     hashes.editedPngSha256 = sha256Buffer(editedBytes);
 
+    if (editResult.svg) {
+      const editSvgBytes = Buffer.from(editResult.svg);
+      await fs.writeFile(editFallbackSvgFile, editSvgBytes);
+      hashes.editedFallbackSvgSha256 = sha256Buffer(editSvgBytes);
+    }
+
     if (job.report?.passed !== false) {
-      const clip = await nim.animateTransition(job.motionPrompt, job.videoModel);
+      clip = await nim.animateTransition(job.motionPrompt, job.videoModel);
       if (clip?.bytes) {
         videoBytes = Buffer.from(clip.bytes);
         await fs.writeFile(videoFile, videoBytes);
@@ -63,6 +82,98 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
         videoUploaded = true;
       }
     }
+
+    // Optional mirror to puter.fs when available
+    let puterMirrored = false;
+    if (store) {
+      await store.initWorkspace();
+      await store.writeFile(`frames/base/${runId}.png`, new Blob([baseBytes], { type: "image/png" }));
+      if (baseResult.svg) {
+        await store.writeFile(
+          `frames/base/${runId}_fallback.svg`,
+          new Blob([baseResult.svg], { type: "image/svg+xml" })
+        );
+      }
+      await store.writeFile(`frames/edited/${runId}.png`, new Blob([editedBytes], { type: "image/png" }));
+      if (editResult.svg) {
+        await store.writeFile(
+          `frames/edited/${runId}_fallback.svg`,
+          new Blob([editResult.svg], { type: "image/svg+xml" })
+        );
+      }
+      if (videoBytes) {
+        await store.writeFile(`videos/${runId}.mp4`, new Blob([videoBytes], { type: "video/mp4" }));
+      }
+      puterMirrored = true;
+    }
+
+    // WordPress media uploads (image + video)
+    const wpUploads = { image: null, video: null };
+    if (job.uploadWordPress) {
+      const wpOpts = {
+        wpBaseUrl: process.env.WP_BASE_URL,
+        wpUsername: process.env.WP_USERNAME,
+        wpAppPassword: process.env.WP_APP_PASSWORD,
+        wpBearerToken: process.env.WP_BEARER_TOKEN,
+      };
+      wpUploads.image = await uploadMediaToWordPress(editFile, {
+        ...wpOpts,
+        mimeType: "image/png",
+        title: `UESP PRCE ${runId} Diagnostic Frame`,
+        altText: job.prompt.slice(0, 120),
+        caption: `run=${runId}`,
+        sha256: hashes.editedPngSha256,
+      });
+      if (videoUploaded) {
+        wpUploads.video = await uploadMediaToWordPress(videoFile, {
+          ...wpOpts,
+          mimeType: "video/mp4",
+          title: `UESP PRCE ${runId} Motion`,
+          caption: `run=${runId}`,
+          sha256: hashes.videoMp4Sha256,
+        });
+      }
+    }
+
+    const diagnostics = {
+      baseSource: baseResult.source, // "genai" | "infer" | "fallback"
+      baseError: baseResult.error || null,
+      editSource: editResult.source, // "genai" | "infer" | "fallback"
+      editError: editResult.error || null,
+      videoSource: clip?.meta?.source || (clip?.bytes ? "remote" : "skipped"),
+    };
+
+    const report = {
+      runId,
+      status: "ok",
+      authSource: nimCfg.source,
+      keyFingerprint: redactKey(nimCfg.apiKey),
+      prompt: job.prompt,
+      referenceLinks: links,
+      diagnostics,
+      hashes,
+      puterMirrored,
+      wpUploads,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await fs.writeFile(path.join(outDir, `${runId}_report.json`), JSON.stringify(report, null, 2), "utf8");
+
+    const manifest = await writeSha256Manifest(artifactsRoot, {
+      runId,
+      status: "ok",
+      githubRunId: process.env.GITHUB_RUN_ID || null,
+      githubSha: process.env.GITHUB_SHA || null,
+      referenceLinks: links,
+      diagnostics,
+      wpUploads,
+    });
+
+    if (store) {
+      await store.writeJson(`reports/${runId}.json`, { ...report, manifest });
+    }
+
+    return { report, manifest };
   } catch (err) {
     const errorReport = {
       runId,
@@ -102,76 +213,6 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
 
     throw err;
   }
-
-  // Optional mirror to puter.fs when available
-  let puterMirrored = false;
-  if (store) {
-    await store.initWorkspace();
-    await store.writeFile(`frames/base/${runId}.png`, new Blob([baseBytes], { type: "image/png" }));
-    await store.writeFile(`frames/edited/${runId}.png`, new Blob([editedBytes], { type: "image/png" }));
-    if (videoBytes) {
-      await store.writeFile(`videos/${runId}.mp4`, new Blob([videoBytes], { type: "video/mp4" }));
-    }
-    puterMirrored = true;
-  }
-
-  // WordPress media uploads (image + video)
-  const wpUploads = { image: null, video: null };
-  if (job.uploadWordPress) {
-    const wpOpts = {
-      wpBaseUrl: process.env.WP_BASE_URL,
-      wpUsername: process.env.WP_USERNAME,
-      wpAppPassword: process.env.WP_APP_PASSWORD,
-      wpBearerToken: process.env.WP_BEARER_TOKEN,
-    };
-    wpUploads.image = await uploadMediaToWordPress(editFile, {
-      ...wpOpts,
-      mimeType: "image/png",
-      title: `UESP PRCE ${runId} Diagnostic Frame`,
-      altText: job.prompt.slice(0, 120),
-      caption: `run=${runId}`,
-      sha256: hashes.editedPngSha256,
-    });
-    if (videoUploaded) {
-      wpUploads.video = await uploadMediaToWordPress(videoFile, {
-        ...wpOpts,
-        mimeType: "video/mp4",
-        title: `UESP PRCE ${runId} Motion`,
-        caption: `run=${runId}`,
-        sha256: hashes.videoMp4Sha256,
-      });
-    }
-  }
-
-  const report = {
-    runId,
-    status: "ok",
-    authSource: nimCfg.source,
-    keyFingerprint: redactKey(nimCfg.apiKey),
-    prompt: job.prompt,
-    referenceLinks: links,
-    hashes,
-    puterMirrored,
-    wpUploads,
-    updatedAt: new Date().toISOString(),
-  };
-
-  await fs.writeFile(path.join(outDir, `${runId}_report.json`), JSON.stringify(report, null, 2), "utf8");
-
-  const manifest = await writeSha256Manifest(artifactsRoot, {
-    runId,
-    status: "ok",
-    githubRunId: process.env.GITHUB_RUN_ID || null,
-    githubSha: process.env.GITHUB_SHA || null,
-    referenceLinks: links,
-    wpUploads,
-  });
-
-  if (store) {
-    await store.writeJson(`reports/${runId}.json`, { ...report, manifest });
-  }
-
-  return { report, manifest };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
