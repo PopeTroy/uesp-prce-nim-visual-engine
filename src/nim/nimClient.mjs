@@ -37,7 +37,6 @@ function escapeXml(str) {
 }
 
 function buildDiagnosticFallback(prompt = "UESP PRCE", reason = "fallback", stage = "base") {
-  // Minimal valid 1x1 PNG header/stub kept for binary compatibility, paired with a readable SVG card
   const pngHex =
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082";
   const bytes = Buffer.from(pngHex, "hex");
@@ -81,6 +80,15 @@ async function parseImageResponse(res) {
 
 export function createNimClient(nimCfg, options = {}) {
   const env = typeof process !== "undefined" ? process.env : {};
+  const openRouterKey = options.openRouterApiKey || env.OPENROUTER_API_KEY || "";
+  const openRouterBaseUrl = cleanBaseUrl(
+    options.openRouterBaseUrl || env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1"
+  );
+  const openRouterGenModel =
+    options.openRouterGenModel || env.OPENROUTER_GEN_MODEL || "black-forest-labs/flux.2-pro";
+  const openRouterEditModel =
+    options.openRouterEditModel || env.OPENROUTER_EDIT_MODEL || "black-forest-labs/flux.2-pro";
+
   const genaiBaseUrl = cleanBaseUrl(
     options.genaiBaseUrl || env.NIM_GENAI_BASE_URL || "https://ai.api.nvidia.com/v1/genai"
   );
@@ -89,21 +97,54 @@ export function createNimClient(nimCfg, options = {}) {
     options.videoBaseUrl || env.NIM_VIDEO_URL || nimCfg.endpoints?.videoUrl || ""
   );
 
-  // Default ON for key-only GitHub Actions runs; set NIM_STRICT_REMOTE=true to fail hard
   const strictRemote =
     options.strictRemote ??
     String(env.NIM_STRICT_REMOTE || "false").toLowerCase() === "true";
 
-  const headers = {
-    Authorization: `Bearer ${nimCfg.apiKey}`,
-    Accept: "application/json",
-  };
+  async function tryOpenRouterImage(model, prompt, size, inputReferences = []) {
+    if (!openRouterKey) {
+      throw new Error("OPENROUTER_API_KEY not configured");
+    }
+    const { width, height } = parseSize(size);
+    const url = `${openRouterBaseUrl}/images`;
+    const body = {
+      model,
+      prompt,
+      size: `${width}x${height}`,
+    };
+    if (inputReferences.length) {
+      body.input_references = inputReferences;
+    }
 
-  async function tryGenAi(model, payload) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${openRouterKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`openrouter ${res.status} @ ${url}: ${errText}`);
+    }
+    return parseImageResponse(res);
+  }
+
+  async function tryNvidiaGenAi(model, payload) {
+    if (!nimCfg?.apiKey) {
+      throw new Error("NVIDIA_API_KEY not configured");
+    }
     const url = `${genaiBaseUrl}/${String(model).replace(/^\/+/, "")}`;
     const res = await fetch(url, {
       method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${nimCfg.apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -113,14 +154,18 @@ export function createNimClient(nimCfg, options = {}) {
     return parseImageResponse(res);
   }
 
-  async function tryInfer(payload) {
+  async function tryNvidiaInfer(payload) {
     if (!inferBaseUrl) {
       throw new Error("NIM_INFER_BASE_URL not configured");
     }
     const url = joinEndpoint(inferBaseUrl, "/v1/infer");
     const res = await fetch(url, {
       method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${nimCfg.apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -131,44 +176,59 @@ export function createNimClient(nimCfg, options = {}) {
   }
 
   return {
-    mode: "key-only-fallback",
+    mode: openRouterKey ? "openrouter-primary" : "nim-fallback",
 
     async generateBase(prompt, model = "black-forest-labs/flux.1-dev", size = "1024x1024") {
-      const { width, height } = parseSize(size);
-      const isKlein4B = String(model).toLowerCase().includes("flux.2-klein-4b");
-      const steps = Number.parseInt(env.NIM_STEPS || (isKlein4B ? "4" : "30"), 10);
-      const seed = Number.parseInt(env.NIM_SEED || "0", 10);
-      const cfgScale = Number.parseFloat(env.NIM_CFG_SCALE || "5");
-
-      const genaiPayload = isKlein4B
-        ? { prompt, width, height, steps }
-        : { prompt, mode: "base", cfg_scale: cfgScale, width, height, seed, steps };
-
-      const inferPayload = isKlein4B
-        ? { prompt, seed, steps }
-        : { prompt, mode: "base", seed, steps };
-
       const errors = [];
+      const { width, height } = parseSize(size);
 
-      try {
-        const bytes = await tryGenAi(model, genaiPayload);
-        return { bytes, svg: null, source: "genai", error: null };
-      } catch (e) {
-        errors.push(e.message);
-      }
-
-      if (inferBaseUrl) {
+      // 1. OpenRouter Images API (primary when OPENROUTER_API_KEY is set)
+      if (openRouterKey) {
         try {
-          const bytes = await tryInfer(inferPayload);
-          return { bytes, svg: null, source: "infer", error: null };
+          const bytes = await tryOpenRouterImage(openRouterGenModel, prompt, size);
+          return { bytes, svg: null, source: "openrouter", modelUsed: openRouterGenModel, error: null };
         } catch (e) {
           errors.push(e.message);
         }
       }
 
-      const combinedError = errors.join(" | ") || "No remote NIM endpoint available";
+      // 2. Self-hosted NIM /v1/infer (if configured)
+      if (inferBaseUrl) {
+        try {
+          const bytes = await tryNvidiaInfer({
+            prompt,
+            mode: "base",
+            cfg_scale: Number.parseFloat(env.NIM_CFG_SCALE || "5"),
+            width,
+            height,
+            seed: Number.parseInt(env.NIM_SEED || "0", 10),
+            steps: Number.parseInt(env.NIM_STEPS || "50", 10),
+          });
+          return { bytes, svg: null, source: "infer", modelUsed: model, error: null };
+        } catch (e) {
+          errors.push(e.message);
+        }
+      }
+
+      // 3. Hosted NVIDIA genai (kept as secondary fallback; many FLUX slugs are 410 EOL)
+      try {
+        const bytes = await tryNvidiaGenAi(model, {
+          prompt,
+          mode: "base",
+          cfg_scale: Number.parseFloat(env.NIM_CFG_SCALE || "5"),
+          width,
+          height,
+          seed: Number.parseInt(env.NIM_SEED || "0", 10),
+          steps: Number.parseInt(env.NIM_STEPS || "50", 10),
+        });
+        return { bytes, svg: null, source: "genai", modelUsed: model, error: null };
+      } catch (e) {
+        errors.push(e.message);
+      }
+
+      const combinedError = errors.join(" | ") || "No reachable image endpoint";
       if (strictRemote) {
-        throw new Error(`NIM generateBase failed: ${combinedError}`);
+        throw new Error(`generateBase failed: ${combinedError}`);
       }
 
       const fallback = buildDiagnosticFallback(prompt, combinedError, "base");
@@ -176,35 +236,56 @@ export function createNimClient(nimCfg, options = {}) {
         bytes: fallback.bytes,
         svg: fallback.svg,
         source: "fallback",
+        modelUsed: openRouterKey ? openRouterGenModel : model,
         error: combinedError,
       };
     },
 
-    async editDiagnosticState(imageBuffer, prompt, model = "black-forest-labs/flux.1-kontext-dev") {
-      const steps = Number.parseInt(env.NIM_EDIT_STEPS || "30", 10);
-      const seed = Number.parseInt(env.NIM_SEED || "0", 10);
-      const dataUri = toDataUri(imageBuffer, "image/png");
+    async editDiagnosticState(imageBuffer, prompt, model = "black-forest-labs/flux-3-image-klein") {
       const errors = [];
+      const dataUri = toDataUri(imageBuffer, "image/png");
 
-      try {
-        const bytes = await tryGenAi(model, { prompt, image: [dataUri], steps, seed });
-        return { bytes, svg: null, source: "genai", error: null };
-      } catch (e) {
-        errors.push(e.message);
-      }
-
-      if (inferBaseUrl) {
+      if (openRouterKey) {
         try {
-          const bytes = await tryInfer({ prompt, image: dataUri, seed, steps });
-          return { bytes, svg: null, source: "infer", error: null };
+          const bytes = await tryOpenRouterImage(openRouterEditModel, prompt, "1024x1024", [
+            dataUri,
+          ]);
+          return { bytes, svg: null, source: "openrouter", modelUsed: openRouterEditModel, error: null };
         } catch (e) {
           errors.push(e.message);
         }
       }
 
-      const combinedError = errors.join(" | ") || "No remote NIM endpoint available";
+      if (inferBaseUrl) {
+        try {
+          const bytes = await tryNvidiaInfer({
+            prompt,
+            image: dataUri,
+            seed: Number.parseInt(env.NIM_SEED || "0", 10),
+            steps: Number.parseInt(env.NIM_EDIT_STEPS || "50", 10),
+          });
+          return { bytes, svg: null, source: "infer", modelUsed: model, error: null };
+        } catch (e) {
+          errors.push(e.message);
+        }
+      }
+
+      try {
+        const bytes = await tryNvidiaGenAi(model, {
+          prompt,
+          image: [dataUri],
+          width: 1024,
+          height: 1024,
+          steps: Number.parseInt(env.NIM_EDIT_STEPS || "50", 10),
+        });
+        return { bytes, svg: null, source: "genai", modelUsed: model, error: null };
+      } catch (e) {
+        errors.push(e.message);
+      }
+
+      const combinedError = errors.join(" | ") || "No reachable image edit endpoint";
       if (strictRemote) {
-        throw new Error(`NIM editDiagnosticState failed: ${combinedError}`);
+        throw new Error(`editDiagnosticState failed: ${combinedError}`);
       }
 
       const fallback = buildDiagnosticFallback(prompt, combinedError, "edit");
@@ -212,6 +293,7 @@ export function createNimClient(nimCfg, options = {}) {
         bytes: fallback.bytes,
         svg: fallback.svg,
         source: "fallback",
+        modelUsed: openRouterKey ? openRouterEditModel : model,
         error: combinedError,
       };
     },
