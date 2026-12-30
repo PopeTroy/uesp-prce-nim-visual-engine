@@ -18,7 +18,8 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
   const nim = createNimClient(nimCfg);
 
   const runId = job.runId || `run-${Date.now()}`;
-  const outDir = path.resolve(job.artifactsRoot || "artifacts", runId);
+  const artifactsRoot = path.resolve(job.artifactsRoot || "artifacts");
+  const outDir = path.join(artifactsRoot, runId);
   await fs.mkdir(outDir, { recursive: true });
 
   const links = parseReferenceLinks(job.referenceLinks);
@@ -29,32 +30,77 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
   const editFile = path.join(outDir, `${runId}_edited.png`);
   const videoFile = path.join(outDir, `${runId}_motion.mp4`);
 
-  const baseBytes = await nim.generateBase(effectivePrompt, job.genModel, job.size || "1024x1024");
-  await fs.writeFile(baseFile, baseBytes);
-
-  const editedBytes = await nim.editDiagnosticState(
-    baseBytes,
-    `${job.editInstruction}${linkContext}`,
-    job.editModel
-  );
-  await fs.writeFile(editFile, editedBytes);
+  let baseBytes;
+  let editedBytes;
+  let videoBytes = null;
+  let videoUploaded = false;
 
   const hashes = {
-    basePngSha256: sha256Buffer(baseBytes),
-    editedPngSha256: sha256Buffer(editedBytes),
+    basePngSha256: null,
+    editedPngSha256: null,
     videoMp4Sha256: null,
   };
 
-  let videoUploaded = false;
-  let videoBytes = null;
-  if (job.report?.passed !== false) {
-    const clip = await nim.animateTransition(job.motionPrompt, job.videoModel);
-    if (clip?.bytes) {
-      videoBytes = Buffer.from(clip.bytes);
-      await fs.writeFile(videoFile, videoBytes);
-      hashes.videoMp4Sha256 = sha256Buffer(videoBytes);
-      videoUploaded = true;
+  try {
+    baseBytes = await nim.generateBase(effectivePrompt, job.genModel, job.size || "1024x1024");
+    await fs.writeFile(baseFile, baseBytes);
+    hashes.basePngSha256 = sha256Buffer(baseBytes);
+
+    editedBytes = await nim.editDiagnosticState(
+      baseBytes,
+      `${job.editInstruction}${linkContext}`,
+      job.editModel
+    );
+    await fs.writeFile(editFile, editedBytes);
+    hashes.editedPngSha256 = sha256Buffer(editedBytes);
+
+    if (job.report?.passed !== false) {
+      const clip = await nim.animateTransition(job.motionPrompt, job.videoModel);
+      if (clip?.bytes) {
+        videoBytes = Buffer.from(clip.bytes);
+        await fs.writeFile(videoFile, videoBytes);
+        hashes.videoMp4Sha256 = sha256Buffer(videoBytes);
+        videoUploaded = true;
+      }
     }
+  } catch (err) {
+    const errorReport = {
+      runId,
+      status: "failed",
+      authSource: nimCfg.source,
+      keyFingerprint: redactKey(nimCfg.apiKey),
+      error: err.message,
+      endpoints: nimCfg.endpoints,
+      models: {
+        genModel: job.genModel,
+        editModel: job.editModel,
+        videoModel: job.videoModel,
+      },
+      referenceLinks: links,
+      hashes,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await fs.writeFile(
+      path.join(outDir, `${runId}_error.json`),
+      JSON.stringify(errorReport, null, 2),
+      "utf8"
+    );
+
+    const manifest = await writeSha256Manifest(artifactsRoot, {
+      runId,
+      status: "failed",
+      githubRunId: process.env.GITHUB_RUN_ID || null,
+      githubSha: process.env.GITHUB_SHA || null,
+      error: err.message,
+    });
+
+    if (store) {
+      await store.initWorkspace();
+      await store.writeJson(`reports/${runId}_error.json`, { ...errorReport, manifest });
+    }
+
+    throw err;
   }
 
   // Optional mirror to puter.fs when available
@@ -99,6 +145,7 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
 
   const report = {
     runId,
+    status: "ok",
     authSource: nimCfg.source,
     keyFingerprint: redactKey(nimCfg.apiKey),
     prompt: job.prompt,
@@ -111,8 +158,9 @@ export async function runDiagnosticFrame(store, job, authSources = {}) {
 
   await fs.writeFile(path.join(outDir, `${runId}_report.json`), JSON.stringify(report, null, 2), "utf8");
 
-  const manifest = await writeSha256Manifest(path.resolve(job.artifactsRoot || "artifacts"), {
+  const manifest = await writeSha256Manifest(artifactsRoot, {
     runId,
+    status: "ok",
     githubRunId: process.env.GITHUB_RUN_ID || null,
     githubSha: process.env.GITHUB_SHA || null,
     referenceLinks: links,
