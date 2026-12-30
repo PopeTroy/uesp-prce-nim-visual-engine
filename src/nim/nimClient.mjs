@@ -28,11 +28,26 @@ function parseSize(size = "1024x1024") {
   };
 }
 
-function buildFallbackPng() {
-  // Valid 1x1 PNG so SHA-256 manifests, artifact uploads, and WP checks stay unblocked
+function escapeXml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function buildDiagnosticFallback(prompt = "UESP PRCE", reason = "fallback", stage = "base") {
+  // Minimal valid 1x1 PNG header/stub kept for binary compatibility, paired with a readable SVG card
   const pngHex =
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082";
-  return Buffer.from(pngHex, "hex");
+  const bytes = Buffer.from(pngHex, "hex");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="576">
+    <rect width="100%" height="100%" fill="#0f111a"/>
+    <text x="48" y="96" fill="#bc13fe" font-size="36" font-family="monospace">UESP PRCE FALLBACK FRAME (${escapeXml(stage)})</text>
+    <text x="48" y="160" fill="#ffffff" font-size="24" font-family="monospace">${escapeXml(prompt.slice(0, 90))}</text>
+    <text x="48" y="220" fill="#9aa4b2" font-size="18" font-family="monospace">Reason: ${escapeXml(reason.slice(0, 120))}</text>
+  </svg>`;
+  return { bytes, svg: Buffer.from(svg, "utf8") };
 }
 
 async function parseImageResponse(res) {
@@ -136,23 +151,33 @@ export function createNimClient(nimCfg, options = {}) {
       const errors = [];
 
       try {
-        return await tryGenAi(model, genaiPayload);
+        const bytes = await tryGenAi(model, genaiPayload);
+        return { bytes, svg: null, source: "genai", error: null };
       } catch (e) {
         errors.push(e.message);
       }
 
       if (inferBaseUrl) {
         try {
-          return await tryInfer(inferPayload);
+          const bytes = await tryInfer(inferPayload);
+          return { bytes, svg: null, source: "infer", error: null };
         } catch (e) {
           errors.push(e.message);
         }
       }
 
+      const combinedError = errors.join(" | ") || "No remote NIM endpoint available";
       if (strictRemote) {
-        throw new Error(`NIM generateBase failed: ${errors.join(" | ")}`);
+        throw new Error(`NIM generateBase failed: ${combinedError}`);
       }
-      return buildFallbackPng();
+
+      const fallback = buildDiagnosticFallback(prompt, combinedError, "base");
+      return {
+        bytes: fallback.bytes,
+        svg: fallback.svg,
+        source: "fallback",
+        error: combinedError,
+      };
     },
 
     async editDiagnosticState(imageBuffer, prompt, model = "black-forest-labs/flux.1-kontext-dev") {
@@ -162,28 +187,41 @@ export function createNimClient(nimCfg, options = {}) {
       const errors = [];
 
       try {
-        return await tryGenAi(model, { prompt, image: [dataUri], steps, seed });
+        const bytes = await tryGenAi(model, { prompt, image: [dataUri], steps, seed });
+        return { bytes, svg: null, source: "genai", error: null };
       } catch (e) {
         errors.push(e.message);
       }
 
       if (inferBaseUrl) {
         try {
-          return await tryInfer({ prompt, image: dataUri, seed, steps });
+          const bytes = await tryInfer({ prompt, image: dataUri, seed, steps });
+          return { bytes, svg: null, source: "infer", error: null };
         } catch (e) {
           errors.push(e.message);
         }
       }
 
+      const combinedError = errors.join(" | ") || "No remote NIM endpoint available";
       if (strictRemote) {
-        throw new Error(`NIM editDiagnosticState failed: ${errors.join(" | ")}`);
+        throw new Error(`NIM editDiagnosticState failed: ${combinedError}`);
       }
-      return buildFallbackPng();
+
+      const fallback = buildDiagnosticFallback(prompt, combinedError, "edit");
+      return {
+        bytes: fallback.bytes,
+        svg: fallback.svg,
+        source: "fallback",
+        error: combinedError,
+      };
     },
 
     async animateTransition(prompt, model = "wan-ai/wan2.2") {
       if (!videoBaseUrl || videoBaseUrl.includes("integrate.api.nvidia.com")) {
-        return { bytes: null, meta: { fallback: true, reason: "No dedicated video NIM endpoint" } };
+        return {
+          bytes: null,
+          meta: { source: "skipped", fallback: true, reason: "No dedicated video NIM endpoint" },
+        };
       }
       const url = joinEndpoint(videoBaseUrl, "/v1/videos");
       try {
@@ -205,15 +243,21 @@ export function createNimClient(nimCfg, options = {}) {
           if (json?.url) {
             const clipRes = await fetch(json.url);
             if (clipRes.ok) {
-              return { bytes: Buffer.from(await clipRes.arrayBuffer()), meta: json };
+              return {
+                bytes: Buffer.from(await clipRes.arrayBuffer()),
+                meta: { ...json, source: "remote" },
+              };
             }
           }
-          return { bytes: null, meta: json };
+          return { bytes: null, meta: { ...json, source: "remote" } };
         }
-        return { bytes: Buffer.from(await res.arrayBuffer()), meta: { contentType } };
+        return {
+          bytes: Buffer.from(await res.arrayBuffer()),
+          meta: { contentType, source: "remote" },
+        };
       } catch (err) {
         if (strictRemote) throw err;
-        return { bytes: null, meta: { fallback: true, reason: err.message } };
+        return { bytes: null, meta: { source: "fallback", fallback: true, reason: err.message } };
       }
     },
   };
