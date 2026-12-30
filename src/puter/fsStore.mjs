@@ -1,7 +1,7 @@
 export class PuterFsStore {
   constructor(puterClient = globalThis.puter, rootDir = "uesp-prce") {
     if (!puterClient?.fs) {
-      throw new Error("puter.fs is not available. Load Puter.js or pass a puter client.");
+      throw new Error("puter.fs is not available. Provide a Puter client with .fs.");
     }
     this.puter = puterClient;
     this.fs = puterClient.fs;
