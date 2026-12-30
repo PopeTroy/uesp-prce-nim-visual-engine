@@ -1,0 +1,11 @@
+{
+  "name": "uesp-prce-nim-visual-engine",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "UESP PRCE diagnostic visual generation, editing, and animation pipeline using NVIDIA NIM and puter.fs",
+  "scripts": {
+    "run:demo": "node src/puter/pipelineRunner.mjs",
+    "test:secrets": "node --input-type=module -e \"import { resolveNimConfig } from './src/config/nimSecrets.mjs'; resolveNimConfig({ env: { NVIDIA_API_KEY: 'nvapi-demo-key-1234' } }).then(c => console.log(c.source, c.endpoints.imageGenUrl));\"",
+    "test:py": "pytest -q"
+  }
+}
