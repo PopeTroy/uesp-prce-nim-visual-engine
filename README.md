@@ -1,2 +1,3 @@
 # uesp-prce-nim-visual-engine
 High-fidelity, equation-anchored image generation, editing, and video animation pipeline powered by NVIDIA NIM Visual GenAI microservices and UESP/PRCE diagnostic invariants.
+A modular Python + Docker Compose orchestration repository that binds visual generation (FLUX.1-dev, FLUX.2-klein, Qwen-Image), targeted image editing (FLUX.1-Kontext-dev, Qwen-Image-Edit), and video/character animation (Wan2.2, Wan2.2-Animate-2-14B) to the UESP (structural mapping, data harmonization, workflow sync) and PRCE (Dimensional Tension T_d, Structural Harmonic Index \text{SHI}, Apex Protocol stabilization) diagnostic framework. Every frame passes a quantitative fidelity and throughput gate before progressing to editing or video synthesis.
