@@ -2,8 +2,58 @@ name: UESP PRCE NIM Pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      prompt:
+        description: "UESP PRCE diagnostic prompt for image generation"
+        required: true
+        type: string
+        default: "UESP PRCE diagnostic topology diagram, clean vector grid, high contrast"
+      edit_instruction:
+        description: "Targeted edit instruction for image editing stage"
+        required: false
+        type: string
+        default: "Highlight node PRCE-02 resonance fault in amber with crisp callout"
+      motion_prompt:
+        description: "Motion prompt for Wan2.2 image-to-video animation"
+        required: false
+        type: string
+        default: "Smooth telemetry pulse along UESP PRCE diagnostic bus"
+      reference_links:
+        description: "Space- or newline-separated reference URLs (optional)"
+        required: false
+        type: string
+        default: ""
+      run_id:
+        description: "Optional run identifier (defaults to github.run_id)"
+        required: false
+        type: string
+        default: ""
+      upload_wordpress:
+        description: "Upload generated image and video to WordPress Media Library"
+        required: false
+        type: boolean
+        default: true
+      gen_model:
+        description: "NIM image generation model"
+        required: false
+        type: string
+        default: "black-forest-labs/flux.1-dev"
+      edit_model:
+        description: "NIM image edit model"
+        required: false
+        type: string
+        default: "black-forest-labs/flux.1-kontext-dev"
+      video_model:
+        description: "NIM video/animation model"
+        required: false
+        type: string
+        default: "wan-ai/wan2.2"
   push:
     branches: [main]
+
+permissions:
+  contents: read
+  actions: write
 
 jobs:
   verify-and-test:
@@ -20,9 +70,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python test deps
-        run: pip install numpy pytest
+        run: python -m pip install --upgrade pip && pip install numpy pytest setuptools
 
       - name: Run Python equation tests
+        env:
+          PYTHONPATH: src
         run: pytest -q
 
       - name: Verify NVIDIA_API_KEY secret wiring
@@ -32,3 +84,42 @@ jobs:
           NIM_IMAGE_EDIT_URL: ${{ vars.NIM_IMAGE_EDIT_URL }}
           NIM_VIDEO_URL: ${{ vars.NIM_VIDEO_URL }}
         run: node src/puter/pipelineRunner.mjs --verify-auth
+
+      - name: Run UESP PRCE pipeline, SHA-256 manifest, and WordPress upload
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_IMAGE_GEN_URL: ${{ vars.NIM_IMAGE_GEN_URL }}
+          NIM_IMAGE_EDIT_URL: ${{ vars.NIM_IMAGE_EDIT_URL }}
+          NIM_VIDEO_URL: ${{ vars.NIM_VIDEO_URL }}
+          WP_BASE_URL: ${{ secrets.WP_BASE_URL }}
+          WP_USERNAME: ${{ secrets.WP_USERNAME }}
+          WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
+          WP_BEARER_TOKEN: ${{ secrets.WP_BEARER_TOKEN }}
+          PIPELINE_PROMPT: ${{ inputs.prompt }}
+          PIPELINE_EDIT_INSTRUCTION: ${{ inputs.edit_instruction }}
+          PIPELINE_MOTION_PROMPT: ${{ inputs.motion_prompt }}
+          PIPELINE_REFERENCE_LINKS: ${{ inputs.reference_links }}
+          PIPELINE_RUN_ID: ${{ inputs.run_id }}
+          PIPELINE_UPLOAD_WP: ${{ inputs.upload_wordpress }}
+          PIPELINE_GEN_MODEL: ${{ inputs.gen_model }}
+          PIPELINE_EDIT_MODEL: ${{ inputs.edit_model }}
+          PIPELINE_VIDEO_MODEL: ${{ inputs.video_model }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: node src/puter/pipelineRunner.mjs --execute
+
+      - name: Verify SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload UESP PRCE artifacts (SHA-256 verified)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: uesp-prce-artifacts-${{ github.run_id }}
+          path: |
+            artifacts/**
+            !artifacts/**/*.tmp
+          if-no-files-found: error
+          retention-days: 30
