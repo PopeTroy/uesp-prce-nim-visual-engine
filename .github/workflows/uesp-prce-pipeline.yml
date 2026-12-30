@@ -1,0 +1,34 @@
+name: UESP PRCE NIM Pipeline
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  verify-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test deps
+        run: pip install numpy pytest
+
+      - name: Run Python equation tests
+        run: pytest -q
+
+      - name: Verify NVIDIA_API_KEY secret wiring
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_IMAGE_GEN_URL: ${{ vars.NIM_IMAGE_GEN_URL }}
+          NIM_IMAGE_EDIT_URL: ${{ vars.NIM_IMAGE_EDIT_URL }}
+          NIM_VIDEO_URL: ${{ vars.NIM_VIDEO_URL }}
+        run: node src/puter/pipelineRunner.mjs --verify-auth
